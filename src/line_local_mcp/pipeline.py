@@ -573,7 +573,7 @@ def _before_notify_after(profile: Profile, event: dict[str, Any]) -> bool:
 
 def _watch_mirror_incremental(profile: Profile, bootstrap: bool) -> dict[str, Any]:
     """Capture every mirror event once by mirror sequence, including unknown senders."""
-    from .mirror import Mirror, media_path
+    from .mirror import Mirror, media_path, read_media_manifest
 
     assert profile.mirror_db is not None
     with _lock(profile):
@@ -590,6 +590,7 @@ def _watch_mirror_incremental(profile: Profile, bootstrap: bool) -> dict[str, An
         recorded = {str(event.get("mirror_fingerprint")) for _fp, event in inbox_rows(profile)}
         recorded_outgoing = {str(event.get("mirror_fingerprint"))
                              for _fp, event in outbox_rows(profile)}
+        media_manifest = read_media_manifest(profile.media_dir) if profile.media_dir else {}
         counts = Counter()
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         for seq, fingerprint, kind, payload, collected_at in rows:
@@ -613,6 +614,15 @@ def _watch_mirror_incremental(profile: Profile, bootstrap: bool) -> dict[str, An
                         path = media_path(profile.media_dir, media_id)
                         row["local_path"] = str(path) if path.is_file() else None
                         row["media_status"] = "saved" if path.is_file() else "unavailable"
+                        if path.is_file():
+                            details = media_manifest.get(media_id, {})
+                            row["sha256"] = details.get("sha256") or hashlib.sha256(
+                                path.read_bytes()).hexdigest()
+                            row["original_filename"] = details.get("filename") or row.get("filename")
+                            row["quality"] = details.get("quality", "unknown")
+                            row["detected_mime"] = details.get("detected_mime")
+                            row["width"] = details.get("width")
+                            row["height"] = details.get("height")
                 event = {"detected_at": now, "profile": profile.name,
                          "project_label": profile.project_label, "contact": profile.contact,
                          "mirror_seq": seq, "mirror_fingerprint": fingerprint,

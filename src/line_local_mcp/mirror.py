@@ -16,6 +16,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import sqlite3
 import sys
 import tempfile
@@ -61,6 +62,7 @@ class CollectorConfig:
     trigger_sync: bool
     media_chats: tuple[str, ...] = ()
     media_dir: Path | None = None
+    media_dirs: dict[str, Path] | None = None
 
     @property
     def lock_file(self) -> Path:
@@ -87,6 +89,14 @@ def load_collector_config(config_path: Path) -> CollectorConfig:
         isinstance(key, str) and isinstance(value, str) for key, value in env.items()
     ):
         raise ValueError("collector.env must contain string values")
+    media_dirs = raw.get("media_dirs", {})
+    if not isinstance(media_dirs, dict) or not all(
+        isinstance(chat, str) and isinstance(path, str) and path.strip()
+        for chat, path in media_dirs.items()
+    ):
+        raise ValueError("collector.media_dirs must map chat names to paths")
+    if any(chat not in chats for chat in media_dirs):
+        raise ValueError("collector.media_dirs contains a chat outside collector.chats")
     return CollectorConfig(
         mirror_db=Path(_expand(mirror_db)),
         chats=tuple(dict.fromkeys(chats)),
@@ -95,6 +105,7 @@ def load_collector_config(config_path: Path) -> CollectorConfig:
         trigger_sync=bool(raw.get("trigger_sync", True)),
         media_chats=tuple(raw.get("media_chats", [])),
         media_dir=Path(_expand(str(raw["media_dir"]))) if raw.get("media_dir") else None,
+        media_dirs={chat: Path(_expand(path)) for chat, path in media_dirs.items()},
     )
 
 
@@ -222,6 +233,84 @@ def _save_media(directory: Path, media_id: str, data: bytes) -> Path:
             os.unlink(temp)
     return target
 
+
+def read_media_manifest(directory: Path) -> dict[str, dict[str, Any]]:
+    manifest = directory / "manifest.jsonl"
+    try:
+        lines = manifest.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {}
+    rows = {}
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("media_id"), str):
+            rows[row["media_id"]] = row
+    return rows
+
+
+def _detected_media_mime(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data.startswith(b"%PDF-"):
+        return "application/pdf"
+    if data.startswith(b"PK\x03\x04"):
+        return "application/zip"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video/mp4"
+    return None
+
+
+def _record_media(directory: Path, item: dict[str, Any], source: Any,
+                  recorded: dict[str, dict[str, Any]]) -> None:
+    """Append the checksum and source name once, after the bytes are durable."""
+    from .media import image_size, is_thumbnail
+
+    media_id = str(item["media_id"])
+    if media_id in recorded and all(
+        key in recorded[media_id]
+        for key in ("chat_id", "sender", "time", "kind", "detected_mime")
+    ):
+        return
+    path = media_path(directory, media_id)
+    data = path.read_bytes()
+    dimensions = image_size(data)
+    detected_mime = _detected_media_mime(data)
+    raw_name = item.get("filename") or getattr(source, "filename", None)
+    original_name = posixpath.basename(str(raw_name).replace("\\", "/")) if raw_name else None
+    row = {
+        "media_id": media_id,
+        "attachment_fingerprint": hashlib.sha256(f"attachment:{media_id}".encode()).hexdigest(),
+        "chat_id": item.get("chatId"),
+        "sender": item.get("from"),
+        "time": item.get("time"),
+        "kind": item.get("kind"),
+        "filename": original_name,
+        "mime": getattr(source, "mime", None) or item.get("mime"),
+        "detected_mime": detected_mime,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "width": dimensions[0] if dimensions else None,
+        "height": dimensions[1] if dimensions else None,
+        "quality": "preview" if is_thumbnail(dimensions) or (
+            item.get("kind") == "video" and detected_mime in
+            {"image/jpeg", "image/png", "image/gif"}) else "unknown",
+        "source": "archive /media",
+    }
+    manifest = directory / "manifest.jsonl"
+    descriptor = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    recorded[media_id] = row
+
 @contextmanager
 def _single_flight(lock_file: Path) -> Iterator[bool]:
     lock_file.parent.mkdir(parents=True, exist_ok=True)
@@ -291,17 +380,24 @@ def collect(config: CollectorConfig, client: ArchiveReader) -> dict[str, Any]:
                 attachment_list = (
                     attachments.get("attachments", []) if isinstance(attachments, dict) else []
                 )
-                if chat in config.media_chats and config.media_dir is not None:
+                media_dir = (config.media_dirs or {}).get(chat)
+                if media_dir is None and chat in config.media_chats:
+                    media_dir = config.media_dir
+                if media_dir is not None:
+                    recorded_media = read_media_manifest(media_dir)
                     for item in attachment_list:
                         media_id = str(item.get("media_id") or "")
-                        if not media_id or item.get("available") is False:
+                        if not media_id:
                             continue
-                        target = media_path(config.media_dir, media_id)
-                        if target.exists():
+                        target = media_path(media_dir, media_id)
+                        if item.get("available") is False and not target.exists():
                             continue
                         try:
-                            payload = client.fetch_media(media_id)  # type: ignore[attr-defined]
-                            _save_media(config.media_dir, media_id, payload.data)
+                            payload = None
+                            if not target.exists():
+                                payload = client.fetch_media(media_id)  # type: ignore[attr-defined]
+                                _save_media(media_dir, media_id, payload.data)
+                            _record_media(media_dir, item, payload, recorded_media)
                         except Exception as exc:  # noqa: BLE001 - metadata still lands
                             media_errors[hashlib.sha256(media_id.encode()).hexdigest()] = (
                                 f"{type(exc).__name__}: {exc}")
@@ -344,7 +440,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", required=True, type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="one read-only collection pass into the mirror")
-    run.add_argument("--chat", help="collect only this configured chat")
+    run.add_argument("--chat", action="append", help="collect only named configured chats")
     commands.add_parser("stats", help="print mirror counts and last sync state")
     return parser
 
@@ -361,9 +457,9 @@ def main() -> int:
                 mirror.close()
         else:
             if args.chat:
-                if args.chat not in config.chats:
-                    raise ValueError(f"chat {args.chat!r} is not configured")
-                config = replace(config, chats=(args.chat,))
+                if any(chat not in config.chats for chat in args.chat):
+                    raise ValueError("--chat includes a chat outside collector.chats")
+                config = replace(config, chats=tuple(dict.fromkeys(args.chat)))
             result = collect(config, _client_from_env(config.env))
     except (ValueError, ConfigurationError, sqlite3.Error) as exc:
         print(f"line-local-collector: {exc}", file=sys.stderr)

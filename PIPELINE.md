@@ -68,6 +68,17 @@ bytes into a private `0700` directory with `0600` files. The profile may use the
 same `media_dir` to link each attachment row to its local copy. A failed media
 fetch leaves metadata with `media_status = "unavailable"` and is retried on a
 later collection pass while the attachment remains in the archive's result window.
+For multiple isolated profiles, use `[collector.media_dirs]` to map each chat to
+its private directory. Each directory also gets an append-only `manifest.jsonl`
+with the original filename when supplied, SHA-256 of the saved bytes, MIME,
+detected byte format, dimensions, preview/unknown quality, and attachment identity fields.
+For example, a video attachment whose `/media` bytes are JPEG is marked as a
+preview. The inbox
+attachment row records the matching path and checksum. These are the bytes
+returned by archive `/media`; a small preview cannot be promoted to an original
+image. The collector's `LINE_MCP_MAX_MEDIA_BYTES` caps one download; larger or
+unavailable media remain metadata only. See the separate upstream event-feed
+proposal in `docs/line-upstream-event-feed-proposal.md`.
 
 If the upstream archive exposes an unsend event or `unsent_at`, the watcher appends
 a separate `已收回` record and keeps the original row. The current archive `/chat`

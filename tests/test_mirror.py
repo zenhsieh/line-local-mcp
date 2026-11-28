@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import os
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from line_local_mcp.mirror import (
     Mirror,
@@ -58,7 +61,7 @@ class FakeArchive:
 
     def fetch_media(self, media_id):
         self.calls.append(("GET", "/media"))
-        return SimpleNamespace(data=b"image-bytes")
+        return SimpleNamespace(data=b"image-bytes", filename="photo.jpg", mime="image/jpeg")
 
 
 def write_config(
@@ -134,6 +137,13 @@ def test_incremental_inbox_keeps_unknown_sender_and_media_private(tmp_path):
     assert saved.read_bytes() == b"image-bytes"
     assert saved.stat().st_mode & 0o777 == 0o600
     assert saved.parent.stat().st_mode & 0o777 == 0o700
+    manifest = saved.parent / "manifest.jsonl"
+    details = json.loads(manifest.read_text().splitlines()[0])
+    assert details["filename"] == "photo.jpg"
+    assert details["sha256"] == hashlib.sha256(b"image-bytes").hexdigest()
+    assert manifest.stat().st_mode & 0o777 == 0o600
+    assert events[1]["attachments"][0]["sha256"] == details["sha256"]
+    assert events[1]["attachments"][0]["original_filename"] == "photo.jpg"
     assert asyncio.run(watch(profile))["new_messages"] == 0
     assert len(profile.inbox_file.read_text().splitlines()) == 2
     mirror = Mirror(config.mirror_db)
@@ -144,6 +154,75 @@ def test_incremental_inbox_keeps_unknown_sender_and_media_private(tmp_path):
         mirror.close()
     assert asyncio.run(watch(profile))["new_messages"] == 1
     assert json.loads(profile.inbox_file.read_text().splitlines()[-1])["messages"][0]["sender_status"] == "unknown"
+
+
+def test_collector_saves_media_in_isolated_chat_directories(tmp_path):
+    config_path = write_config(tmp_path, extra=f'''
+[collector.media_dirs]
+Client = "{tmp_path / 'client-media'}"
+Other = "{tmp_path / 'other-media'}"
+''')
+
+    class TwoMediaArchive(FakeArchive):
+        def request(self, method, path, params=None):
+            if path == "/attachments" and params["name"] == "Other":
+                return {"attachments": [{"media_id": "m2", "kind": "file", "filename": "sheet.xlsx"}]}
+            return super().request(method, path, params)
+
+    config = load_collector_config(config_path)
+    archive = TwoMediaArchive()
+    collect(config, archive)
+    assert (tmp_path / "client-media" / hashlib.sha256(b"m1").hexdigest()).is_file()
+    assert (tmp_path / "other-media" / hashlib.sha256(b"m2").hexdigest()).is_file()
+    assert len((tmp_path / "client-media" / "manifest.jsonl").read_text().splitlines()) == 1
+    assert len((tmp_path / "other-media" / "manifest.jsonl").read_text().splitlines()) == 1
+    collect(config, archive)
+    assert archive.calls.count(("GET", "/media")) == 2
+    assert len((tmp_path / "client-media" / "manifest.jsonl").read_text().splitlines()) == 1
+
+
+def test_media_manifest_appends_enrichment_without_rewriting_old_row(tmp_path):
+    config_path = write_config(tmp_path, extra=(
+        f'media_chats = ["Client"]\nmedia_dir = "{tmp_path / "media"}"'))
+    config = load_collector_config(config_path)
+    archive = FakeArchive()
+    collect(config, archive)
+    manifest = tmp_path / "media" / "manifest.jsonl"
+    first = manifest.read_text().splitlines()[0]
+    legacy = json.loads(first)
+    for key in ("chat_id", "sender", "time", "kind"):
+        legacy.pop(key)
+    manifest.write_text(json.dumps(legacy) + "\n")
+    collect(config, archive)
+    lines = manifest.read_text().splitlines()
+    assert len(lines) == 2
+    assert lines[0] == json.dumps(legacy)
+    assert json.loads(lines[1])["kind"] == "image"
+    assert archive.calls.count(("GET", "/media")) == 1
+
+
+def test_video_attachment_with_jpeg_bytes_is_marked_preview(tmp_path):
+    config_path = write_config(tmp_path, extra=(
+        f'media_chats = ["Client"]\nmedia_dir = "{tmp_path / "media"}"'))
+    output = BytesIO()
+    Image.new("RGB", (500, 214), "white").save(output, format="JPEG")
+
+    class VideoPreviewArchive(FakeArchive):
+        def request(self, method, path, params=None):
+            if path == "/attachments":
+                return {"attachments": [{"media_id": "video-1", "kind": "video",
+                                          "mime": "video/mp4", "filename": "clip.mp4"}]}
+            return super().request(method, path, params)
+
+        def fetch_media(self, media_id):
+            return SimpleNamespace(data=output.getvalue(), filename="clip.mp4", mime="video/mp4")
+
+    collect(load_collector_config(config_path), VideoPreviewArchive())
+    manifest = tmp_path / "media" / "manifest.jsonl"
+    row = json.loads(manifest.read_text().splitlines()[0])
+    assert row["mime"] == "video/mp4"
+    assert row["detected_mime"] == "image/jpeg"
+    assert row["quality"] == "preview"
 
 
 def test_incremental_inbox_keeps_original_when_unsend_event_arrives(tmp_path):
