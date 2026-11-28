@@ -171,6 +171,56 @@ def test_compact_payload_is_one_short_line_per_item():
     assert _event_compact(event) == "12:21 感謝 / 12:22 [圖 111] / 12:23 [檔✗ 222 a.pdf]"
 
 
+def test_compact_speaker_and_multi_time_options():
+    from line_local_mcp.pipeline import _event_compact
+
+    one = {"attachments": [], "messages": [
+        {"from": "Alice", "text": "Sounds good!", "time": "2026-01-05 10:01", "type": "text"}]}
+    assert _event_compact(one) == "10:01 Sounds good!"  # default unchanged
+    assert _event_compact(one, speaker=True, time="multi") == "Alice：Sounds good!"
+    assert _event_compact(one, time="multi") == "Sounds good!"
+    assert _event_compact(one, speaker=True) == "10:01 Alice：Sounds good!"
+
+    many = {
+        "attachments": [{"available": True, "kind": "image", "media_id": "123", "from": "Bob",
+                         "time": "2026-01-05 10:02"}],
+        "messages": [{"from": "Alice", "text": "Sounds good!", "time": "2026-01-05 10:01", "type": "text"},
+                     {"from": "", "text": "no name", "time": "2026-01-05 10:03", "type": "text"}],
+    }
+    assert _event_compact(many, speaker=True, time="multi") == (
+        "10:01 Alice：Sounds good! / 10:02 Bob：[圖 123] / 10:03 no name"
+    )
+
+
+def test_compact_options_parse_and_validate(tmp_path):
+    import pytest
+
+    from line_local_mcp.pipeline import load_profile
+
+    base = """
+[profiles.p]
+project_label = "P"
+contact = "C"
+state_dir = "{d}/s"
+todo_file = "{d}/t.md"
+source = "jsonl"
+source_file = "{d}/e.jsonl"
+[profiles.p.injection]
+payload = "compact"
+{extra}
+"""
+    cfg = tmp_path / "a.toml"
+    cfg.write_text(base.format(d=tmp_path, extra=""))
+    p = load_profile(cfg, "p")
+    assert (p.compact_speaker, p.compact_time) == (False, "always")
+    cfg.write_text(base.format(d=tmp_path, extra='compact_speaker = true\ncompact_time = "multi"'))
+    p = load_profile(cfg, "p")
+    assert (p.compact_speaker, p.compact_time) == (True, "multi")
+    cfg.write_text(base.format(d=tmp_path, extra='compact_time = "never"'))
+    with pytest.raises(ValueError):
+        load_profile(cfg, "p")
+
+
 def test_pleasantry_detection():
     from line_local_mcp.pipeline import _is_pleasantry
 

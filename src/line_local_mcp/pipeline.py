@@ -70,6 +70,8 @@ class Profile:
     mirror_start_seq: int = 0
     media_dir: Path | None = None
     notify_after: str = ""
+    compact_speaker: bool = False
+    compact_time: str = "always"
 
     @property
     def state_file(self) -> Path:
@@ -168,6 +170,9 @@ def load_profile(config_path: Path, name: str) -> Profile:
     injection_payload = str(injection.get("payload", "event"))
     if injection_payload not in {"event", "task-summary", "compact"}:
         raise ValueError("injection.payload must be event, task-summary, or compact")
+    compact_time = str(injection.get("compact_time", "always"))
+    if compact_time not in {"always", "multi"}:
+        raise ValueError("injection.compact_time must be always or multi")
 
     aliases = raw.get("incoming_aliases", [raw["contact"]])
     notify_after = str(raw.get("notify_after", "")).strip()
@@ -214,6 +219,8 @@ def load_profile(config_path: Path, name: str) -> Profile:
         mirror_start_seq=int(raw.get("mirror_start_seq", 0)),
         media_dir=Path(_expand(str(raw["media_dir"]))) if raw.get("media_dir") else None,
         notify_after=notify_after,
+        compact_speaker=bool(injection.get("compact_speaker", False)),
+        compact_time=compact_time,
     )
 
 
@@ -795,31 +802,39 @@ def _event_task_summary(profile: Profile, fingerprint: str, event: dict[str, Any
 _COMPACT_KIND = {"image": "圖", "file": "檔", "video": "影", "audio": "音", "sticker": "貼"}
 
 
-def _event_compact(event: dict[str, Any]) -> str:
+def _event_compact(event: dict[str, Any], *, speaker: bool = False, time: str = "always") -> str:
     """One short line per item: ``HH:MM text`` or ``HH:MM [圖 media_id]``.
 
     Legend (documented for the receiving agent): 圖/檔/影/音/貼 = attachment kind,
     ``✗`` = attachment not downloadable, the id after the kind is the media_id for
-    line_read_media.  Speaker is omitted because the profile already names the contact.
+    line_read_media.
+
+    ``speaker=True`` prefixes each item with ``發話者：`` (the LINE display name in
+    ``from``); group profiles need it because the contact is the group, not a person.
+    ``time="multi"`` drops ``HH:MM`` when the event has a single item, because the
+    receiving header already carries the time; with several items each keeps its time.
+    Defaults keep the original format.
     """
 
-    rows: list[tuple[str, str]] = []
+    rows: list[tuple[str, str, str]] = []
     for msg in event.get("messages", []):
         text = " ".join(str(msg.get("text", "")).split())
         if not text:
             continue
-        rows.append((str(msg.get("time", "")), text[:400]))
+        rows.append((str(msg.get("time", "")), str(msg.get("from", "") or ""), text[:400]))
     for att in event.get("attachments", []):
         kind = _COMPACT_KIND.get(str(att.get("kind", "")), str(att.get("kind", "") or "附"))
         mark = "" if att.get("available", True) else "✗"
         name = att.get("filename") if att.get("kind") == "file" else None
         label = f"[{kind}{mark} {att.get('media_id', '')}" + (f" {name}" if name else "") + "]"
-        rows.append((str(att.get("time", "")), label))
+        rows.append((str(att.get("time", "")), str(att.get("from", "") or ""), label))
     rows.sort(key=lambda row: row[0])
+    with_time = time != "multi" or len(rows) > 1
     out = []
-    for when, body in rows:
-        hhmm = when[-5:] if len(when) >= 5 else when
-        out.append(f"{hhmm} {body}".strip())
+    for when, who, body in rows:
+        hhmm = (when[-5:] if len(when) >= 5 else when) if with_time else ""
+        text = f"{who}：{body}" if speaker and who else body
+        out.append(f"{hhmm} {text}".strip())
     return " / ".join(out) or "(空事件)"
 
 
@@ -897,7 +912,9 @@ def inject_pending(profile: Profile) -> dict[str, int]:
             if profile.injection_payload == "task-summary":
                 raw_event = _event_task_summary(profile, fingerprint, event)
             elif profile.injection_payload == "compact":
-                raw_event = _event_compact(event)[:4000]
+                raw_event = _event_compact(
+                    event, speaker=profile.compact_speaker, time=profile.compact_time
+                )[:4000]
             else:
                 raw_event = json.dumps(event, ensure_ascii=False)[:12000]
             prompt = profile.prompt_template.format(
