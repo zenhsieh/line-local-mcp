@@ -702,31 +702,29 @@ def space_conversation_snapshot(profile: Profile) -> list[str]:
 
     rows: list[tuple[str, int, str]] = []
     event_index = 0
-    for fingerprint, event in inbox_rows(profile):
-        task_ids = task_ids_by_fingerprint.get(fingerprint)
-        if not task_ids:
-            continue
-        task_ref = "/".join(f"#{task_id:02d}" for task_id in sorted(task_ids))
-        for message in event.get("messages", []):
-            body = " ".join(str(message.get("text", "")).split())
-            if message.get("type") != "text" or not body:
+    for line_fingerprint, event in inbox_rows(profile):
+        # Pre-2026-09-21 tasks point at the whole line (every item);
+        # newer tasks point at one item via the per-message fingerprint.
+        line_task_ids = task_ids_by_fingerprint.get(line_fingerprint, set())
+        for msg_index, (item, is_attachment) in enumerate(_event_items(event)):
+            task_ids = line_task_ids | task_ids_by_fingerprint.get(
+                _message_fingerprint(line_fingerprint, msg_index), set()
+            )
+            if not task_ids:
                 continue
-            event_index += 1
-            timestamp = str(message.get("time", ""))
-            sender = " ".join(str(message.get("from", "")).split())
-            rows.append((timestamp, event_index, f"{task_ref} {_hhmm(timestamp)} {sender}: {body}"))
-        for item in event.get("attachments", []):
-            event_index += 1
+            task_ref = "/".join(f"#{task_id:02d}" for task_id in sorted(task_ids))
             timestamp = str(item.get("time", ""))
             sender = " ".join(str(item.get("from", "")).split())
-            name = item.get("filename") or item.get("kind") or "附件"
-            rows.append(
-                (
-                    timestamp,
-                    event_index,
-                    f"{task_ref} {_hhmm(timestamp)} {sender}: [附件] {name}",
-                )
-            )
+            if is_attachment:
+                event_index += 1
+                name = item.get("filename") or item.get("kind") or "附件"
+                rows.append((timestamp, event_index, f"{task_ref} {_hhmm(timestamp)} {sender}: [附件] {name}"))
+                continue
+            body = " ".join(str(item.get("text", "")).split())
+            if item.get("type") != "text" or not body:
+                continue
+            event_index += 1
+            rows.append((timestamp, event_index, f"{task_ref} {_hhmm(timestamp)} {sender}: {body}"))
     rows.sort(key=lambda row: (row[0], row[1]), reverse=True)
     return [rendered for _timestamp, _index, rendered in rows]
 

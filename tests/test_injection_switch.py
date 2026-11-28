@@ -145,7 +145,9 @@ def test_task_summary_payload_keeps_full_conversation_out_of_agent_context(tmp_p
             "attachments": [],
         },
     )
-    assert reconcile_todos(profile)["created"] == 1
+    # one task per message (since 2026-09-21): the batch makes two tasks,
+    # but injection still sends one task-summary per inbox event
+    assert reconcile_todos(profile)["created"] == 2
     assert inject_pending(profile)["sent"] == 1
     delivered = (tmp_path / "delivered.log").read_text()
     assert "Action needed" in delivered
