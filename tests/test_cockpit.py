@@ -269,26 +269,26 @@ def test_render_always_reserves_green_clear_status_line(tmp_path, monkeypatch, c
 
 
 def test_flap_signature_ignores_state_and_timestamp_but_not_unrelated_text():
-    fired = "[進度] 事件 09-19 21:03 infra-fleet-alerts: 新告警：⚠ [pointer] edge-am62 讀不到"
-    cleared = "[進度] 事件 09-19 21:30 infra-fleet-alerts: 告警已消失：⚠ [pointer] edge-am62 讀不到"
-    other = "[進度] 事件 09-20 12:33 infra-fleet-alerts: 新告警：⚠ [hygiene] LINE watermark 過期"
+    fired = "[進度] 事件 09-19 21:03 alert-feed: 新告警：⚠ [pointer] edge-01 讀不到"
+    cleared = "[進度] 事件 09-19 21:30 alert-feed: 告警已消失：⚠ [pointer] edge-01 讀不到"
+    other = "[進度] 事件 09-20 12:33 alert-feed: 新告警：⚠ [hygiene] LINE watermark 過期"
     plain = "[進行] Build artifact"
 
-    assert _flap_signature(fired) == _flap_signature(cleared) == "⚠ [pointer] edge-am62 讀不到"
+    assert _flap_signature(fired) == _flap_signature(cleared) == "⚠ [pointer] edge-01 讀不到"
     assert _flap_signature(other) != _flap_signature(fired)
     assert _flap_signature(plain) is None
 
 
 def test_flap_compact_body_drops_boilerplate_but_keeps_tag_time_and_finding():
-    fired = "[進度] 事件 09-19 21:03 infra-fleet-alerts: 新告警：⚠ [pointer] edge-am62 讀不到"
-    other_source = "[EVENT] 事件 09-14 10:00 infra-fleet-alerts: 新告警：⚠ [host] pve01 連不上"
+    fired = "[進度] 事件 09-19 21:03 alert-feed: 新告警：⚠ [pointer] edge-01 讀不到"
+    other_source = "[EVENT] 事件 09-14 10:00 alert-feed: 新告警：⚠ [host] host-01 連不上"
     plain = "[進行] Build artifact"
 
     # "事件"/the sender name/"新告警：" all say the same thing on every row of
     # this source -- gone. The `[tag]`, the timestamp, and the actual finding
     # (including the ⚠) survive untouched.
-    assert _flap_compact_body(fired) == "[進度] 09-19 21:03 ⚠ [pointer] edge-am62 讀不到"
-    assert _flap_compact_body(other_source) == "[EVENT] 09-14 10:00 ⚠ [host] pve01 連不上"
+    assert _flap_compact_body(fired) == "[進度] 09-19 21:03 ⚠ [pointer] edge-01 讀不到"
+    assert _flap_compact_body(other_source) == "[EVENT] 09-14 10:00 ⚠ [host] host-01 連不上"
     assert _flap_compact_body(plain) is None
 
 
@@ -296,20 +296,20 @@ def test_rebucket_flap_events_files_by_latest_state_not_checkbox():
     # everything lands in `pending` first, exactly as reconcile_todos writes it --
     # an unchecked task regardless of whether the event is a firing or a clear.
     pending = [
-        (1, "[進度] 事件 09-19 21:03 infra-fleet-alerts: 新告警：⚠ [pointer] am62 讀不到"),
-        (2, "[進度] 事件 09-19 21:30 infra-fleet-alerts: 告警已消失：⚠ [pointer] am62 讀不到"),
-        (3, "[進度] 事件 09-20 12:33 infra-fleet-alerts: 新告警：⚠ [hygiene] watermark 過期"),
+        (1, "[進度] 事件 09-19 21:03 alert-feed: 新告警：⚠ [pointer] edge-01 讀不到"),
+        (2, "[進度] 事件 09-19 21:30 alert-feed: 告警已消失：⚠ [pointer] edge-01 讀不到"),
+        (3, "[進度] 事件 09-20 12:33 alert-feed: 新告警：⚠ [hygiene] watermark 過期"),
         (4, "[待決] Approve exact publication"),
     ]
 
     kept_pending, kept_completed = _rebucket_flap_events(pending, completed=[])
 
-    # am62 fired then cleared -- its LATEST state is resolved, so it is filed
+    # edge-01 fired then cleared -- its LATEST state is resolved, so it is filed
     # under completed and gone from pending, not left sitting there forever.
     assert [task_id for task_id, _body in kept_pending] == [3, 4]
     assert [task_id for task_id, _body in kept_completed] == [2]
     assert kept_completed[0][1].endswith(" ×2")
-    # the still-open hygiene alert lost its "事件 ... infra-fleet-alerts: 新告警："
+    # the still-open hygiene alert lost its "事件 ... alert-feed: 新告警："
     # boilerplate (redundant once a row is filed as pending) but kept its
     # timestamp and the actual finding; the ordinary decision task is untouched
     assert kept_pending[0][1] == "[進度] 09-20 12:33 ⚠ [hygiene] watermark 過期"
@@ -318,9 +318,9 @@ def test_rebucket_flap_events_files_by_latest_state_not_checkbox():
 
 def test_rebucket_flap_events_reopens_pending_after_a_later_firing():
     pending = [
-        (1, "[進度] 事件 09-19 21:03 infra-fleet-alerts: 新告警：⚠ [pointer] am62 讀不到"),
-        (2, "[進度] 事件 09-19 21:30 infra-fleet-alerts: 告警已消失：⚠ [pointer] am62 讀不到"),
-        (3, "[進度] 事件 09-20 03:38 infra-fleet-alerts: 新告警：⚠ [pointer] am62 讀不到"),
+        (1, "[進度] 事件 09-19 21:03 alert-feed: 新告警：⚠ [pointer] edge-01 讀不到"),
+        (2, "[進度] 事件 09-19 21:30 alert-feed: 告警已消失：⚠ [pointer] edge-01 讀不到"),
+        (3, "[進度] 事件 09-20 03:38 alert-feed: 新告警：⚠ [pointer] edge-01 讀不到"),
     ]
 
     kept_pending, kept_completed = _rebucket_flap_events(pending, completed=[])
@@ -343,7 +343,7 @@ def test_rebucket_flap_events_respects_an_already_checked_row_even_if_it_reads_o
 
     pending: list[tuple[int, str]] = []
     completed = [
-        (62, "[EVENT] [0914] 事件 09-14 10:00 infra-fleet-alerts: 新告警：⚠ [host] pve01 連不上"),
+        (62, "[EVENT] [0914] 事件 09-14 10:00 alert-feed: 新告警：⚠ [host] host-01 連不上"),
     ]
 
     kept_pending, kept_completed = _rebucket_flap_events(pending, completed)
@@ -360,10 +360,10 @@ def test_flap_signature_ignores_a_trailing_batched_message_count():
     for the literal same alert never retire each other.
     """
 
-    fired = "[進度] 事件 09-20 03:38 infra-fleet-alerts: 新告警：⚠ [host] edge-am62 連不上 (+1 messages)"
-    cleared = "[進度] 事件 09-20 22:46 infra-fleet-alerts: 告警已消失：⚠ [host] edge-am62 連不上 (+2 messages)"
+    fired = "[進度] 事件 09-20 03:38 alert-feed: 新告警：⚠ [host] edge-01 連不上 (+1 messages)"
+    cleared = "[進度] 事件 09-20 22:46 alert-feed: 告警已消失：⚠ [host] edge-01 連不上 (+2 messages)"
 
-    assert _flap_signature(fired) == _flap_signature(cleared) == "⚠ [host] edge-am62 連不上"
+    assert _flap_signature(fired) == _flap_signature(cleared) == "⚠ [host] edge-01 連不上"
 
     pending = [(217, fired)]
     completed = [(221, cleared)]
@@ -378,13 +378,13 @@ def test_render_pending_tab_collapses_a_flapping_alert_with_a_colored_count(
     profile = _profile(tmp_path)
     profile.todo_file.write_text(
         "# Tasks\n\n<!-- next-task-id: 5 -->\n\n"
-        "- [ ] [01] [進度] 事件 09-19 21:03 infra-fleet-alerts: "
-        "新告警：⚠ [pointer] edge-am62 讀不到\n"
-        "- [ ] [02] [進度] 事件 09-19 21:30 infra-fleet-alerts: "
-        "告警已消失：⚠ [pointer] edge-am62 讀不到\n"
-        "- [ ] [03] [進度] 事件 09-19 21:35 infra-fleet-alerts: "
-        "新告警：⚠ [pointer] edge-am62 讀不到\n"
-        "- [ ] [04] [進度] 事件 09-20 12:33 infra-fleet-alerts: "
+        "- [ ] [01] [進度] 事件 09-19 21:03 alert-feed: "
+        "新告警：⚠ [pointer] edge-01 讀不到\n"
+        "- [ ] [02] [進度] 事件 09-19 21:30 alert-feed: "
+        "告警已消失：⚠ [pointer] edge-01 讀不到\n"
+        "- [ ] [03] [進度] 事件 09-19 21:35 alert-feed: "
+        "新告警：⚠ [pointer] edge-01 讀不到\n"
+        "- [ ] [04] [進度] 事件 09-20 12:33 alert-feed: "
         "新告警：⚠ [hygiene] watermark 過期\n",
         encoding="utf-8",
     )
@@ -399,7 +399,7 @@ def test_render_pending_tab_collapses_a_flapping_alert_with_a_colored_count(
     left_rows = [line.split(" │ ", 1)[0] for line in rendered.splitlines()[1:-1]]
     joined = "\n".join(left_rows)
 
-    # three flapping am62 rows collapse into one line under the latest task id
+    # three flapping edge-01 rows collapse into one line under the latest task id
     assert "03." in joined
     assert "01." not in joined and "02." not in joined
     assert "×3" in joined
@@ -417,10 +417,10 @@ def test_render_moves_a_resolved_alert_from_pending_to_completed(
     profile = _profile(tmp_path)
     profile.todo_file.write_text(
         "# Tasks\n\n<!-- next-task-id: 3 -->\n\n"
-        "- [ ] [01] [進度] 事件 09-19 21:03 infra-fleet-alerts: "
-        "新告警：⚠ [pointer] edge-am62 讀不到\n"
-        "- [ ] [02] [進度] 事件 09-19 21:30 infra-fleet-alerts: "
-        "告警已消失：⚠ [pointer] edge-am62 讀不到\n",
+        "- [ ] [01] [進度] 事件 09-19 21:03 alert-feed: "
+        "新告警：⚠ [pointer] edge-01 讀不到\n"
+        "- [ ] [02] [進度] 事件 09-19 21:30 alert-feed: "
+        "告警已消失：⚠ [pointer] edge-01 讀不到\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -430,7 +430,7 @@ def test_render_moves_a_resolved_alert_from_pending_to_completed(
 
     _render(profile, "pending", 0, False)
     pending_rendered = capsys.readouterr().out
-    assert "edge-am62" not in pending_rendered
+    assert "edge-01" not in pending_rendered
     assert "待辦 0" in pending_rendered
 
     _render(profile, "completed", 0, False)
@@ -438,7 +438,7 @@ def test_render_moves_a_resolved_alert_from_pending_to_completed(
     left_rows = [line.split(" │ ", 1)[0] for line in completed_rendered.splitlines()[1:-1]]
     joined = "\n".join(left_rows)
     assert "02." in joined
-    assert "edge-am62" in joined
+    assert "edge-01" in joined
     assert "×2" in joined
 
 

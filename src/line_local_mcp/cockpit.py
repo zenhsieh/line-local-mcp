@@ -941,7 +941,7 @@ REPEAT_MARK_RE = re.compile(r" ×\d+$")
 def _flap_parts(body: str) -> tuple[str, bool] | None:
     """(alert identity, is-firing) for a flap-shaped row, or None if it isn't one.
 
-    Only messages that look like a `dgfleet`/fleet-alert appear/clear pair carry
+    Only messages that look like a fleet-alert appear/clear pair carry
     a signature -- everything else returns None so it's never touched by the
     rebucketing below. A wrong match here would hide a distinct event under
     someone else's identity, which is worse than never collapsing at all.
@@ -979,7 +979,7 @@ def _flap_signature(body: str) -> str | None:
 def _flap_compact_body(body: str) -> str | None:
     """Drop the boilerplate a flap row's own text carries once it's bucketed.
 
-    `事件 MM-DD HH:MM infra-fleet-alerts: 新告警：` says nothing once the row
+    `事件 MM-DD HH:MM alert-feed: 新告警：` says nothing once the row
     has been filed: pending already means open, completed already means
     closed (and carries its own `[完成]`/`[MMDD完成]` badge), and the sender
     is always the same one alias for this whole source. All of that is pure
