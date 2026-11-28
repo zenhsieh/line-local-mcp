@@ -52,6 +52,23 @@ archive.sqlite  ── /sync ──▶  line-local-collector  ──▶  mirror.
 - The mirror is opened in WAL mode with a busy timeout.  Readers never block the
   writer and the writer never blocks readers.  Do not add a second writer.
 
+For a group that must keep every sender, set `capture_all_senders = true`,
+`self_sender_id`, and `mirror_start_seq` on that profile. The watcher then reads
+every mirror row after its saved `mirror_seq`, appends one inbox row per event,
+and labels senders outside `incoming_aliases` as `unknown`. The mirror sequence
+is saved after the inbox append; a retry checks existing mirror fingerprints.
+Set `media_chats` and `media_dir` on the collector to copy available attachment
+bytes into a private `0700` directory with `0600` files. The profile may use the
+same `media_dir` to link each attachment row to its local copy. A failed media
+fetch leaves metadata with `media_status = "unavailable"` and is retried on a
+later collection pass while the attachment remains in the archive's result window.
+
+If the upstream archive exposes an unsend event or `unsent_at`, the watcher appends
+a separate `已收回` record and keeps the original row. The current archive `/chat`
+response has no original message ID or unsend event, so polling cannot recover
+a message retracted before the archive exposes it. Shorter polling reduces that
+window; strict preservation requires an upstream receive-time event feed.
+
 Install `systemd/line-local-collector.{service,timer}` once per host, then switch
 profiles to `source = "mirror"` one at a time following the migration steps below.
 Interactive MCP sessions should stop calling `line_sync`; the collector keeps the

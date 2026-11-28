@@ -13,14 +13,16 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import sqlite3
 import sys
+import tempfile
 import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -57,6 +59,8 @@ class CollectorConfig:
     poll_limit: int
     env: dict[str, str]
     trigger_sync: bool
+    media_chats: tuple[str, ...] = ()
+    media_dir: Path | None = None
 
     @property
     def lock_file(self) -> Path:
@@ -89,6 +93,8 @@ def load_collector_config(config_path: Path) -> CollectorConfig:
         poll_limit=int(raw.get("poll_limit", 200)),
         env={key: _expand(value) for key, value in env.items()},
         trigger_sync=bool(raw.get("trigger_sync", True)),
+        media_chats=tuple(raw.get("media_chats", [])),
+        media_dir=Path(_expand(str(raw["media_dir"]))) if raw.get("media_dir") else None,
     )
 
 
@@ -174,6 +180,13 @@ class Mirror:
         rows.reverse()
         return rows
 
+    def since(self, chat: str, seq: int) -> list[tuple[int, str, str, dict[str, Any]]]:
+        """All later rows, without a newest-N window that can silently skip bursts."""
+        return [(row["seq"], row["fingerprint"], row["kind"], json.loads(row["payload"]))
+                for row in self.conn.execute(
+                    "SELECT seq, fingerprint, kind, payload FROM events"
+                    " WHERE chat = ? AND seq > ? ORDER BY seq", (chat, seq))]
+
     def stats(self) -> dict[str, Any]:
         counts = {
             row["kind"]: row["n"]
@@ -184,6 +197,29 @@ class Mirror:
                 "chats": chats, "last_collected_at": self.get_meta("last_collected_at"),
                 "last_sync": self.get_meta("last_sync"), "last_sync_error": self.get_meta("last_sync_error")}
 
+
+def media_path(directory: Path, media_id: str) -> Path:
+    return directory / hashlib.sha256(media_id.encode()).hexdigest()
+
+
+def _save_media(directory: Path, media_id: str, data: bytes) -> Path:
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(directory, 0o700)
+    target = media_path(directory, media_id)
+    if target.exists():
+        return target
+    descriptor, temp = tempfile.mkstemp(prefix=".media-", dir=directory)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+    return target
 
 @contextmanager
 def _single_flight(lock_file: Path) -> Iterator[bool]:
@@ -238,6 +274,7 @@ def collect(config: CollectorConfig, client: ArchiveReader) -> dict[str, Any]:
             new_total = 0
             per_chat: dict[str, dict[str, int]] = {}
             pull_errors: dict[str, str] = {}
+            media_errors: dict[str, str] = {}
             for chat in config.chats:
                 try:
                     messages = client.request(
@@ -253,6 +290,20 @@ def collect(config: CollectorConfig, client: ArchiveReader) -> dict[str, Any]:
                 attachment_list = (
                     attachments.get("attachments", []) if isinstance(attachments, dict) else []
                 )
+                if chat in config.media_chats and config.media_dir is not None:
+                    for item in attachment_list:
+                        media_id = str(item.get("media_id") or "")
+                        if not media_id or item.get("available") is False:
+                            continue
+                        target = media_path(config.media_dir, media_id)
+                        if target.exists():
+                            continue
+                        try:
+                            payload = client.fetch_media(media_id)  # type: ignore[attr-defined]
+                            _save_media(config.media_dir, media_id, payload.data)
+                        except Exception as exc:  # noqa: BLE001 - metadata still lands
+                            media_errors[hashlib.sha256(media_id.encode()).hexdigest()] = (
+                                f"{type(exc).__name__}: {exc}")
                 rows = [(fp, "message", chat, row) for fp, row in _message_rows(message_list)]
                 rows += [(fp, "attachment", chat, row) for fp, row in _attachment_rows(attachment_list)]
                 new = mirror.insert_events(rows, now)
@@ -272,6 +323,7 @@ def collect(config: CollectorConfig, client: ArchiveReader) -> dict[str, Any]:
                 "new_events": new_total,
                 "chats": per_chat,
                 "pull_errors": pull_errors,
+                "media_errors": media_errors,
             }
         finally:
             mirror.close()
@@ -290,7 +342,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="line-local-collector")
     parser.add_argument("--config", required=True, type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("run", help="one read-only collection pass into the mirror")
+    run = commands.add_parser("run", help="one read-only collection pass into the mirror")
+    run.add_argument("--chat", help="collect only this configured chat")
     commands.add_parser("stats", help="print mirror counts and last sync state")
     return parser
 
@@ -306,6 +359,10 @@ def main() -> int:
             finally:
                 mirror.close()
         else:
+            if args.chat:
+                if args.chat not in config.chats:
+                    raise ValueError(f"chat {args.chat!r} is not configured")
+                config = replace(config, chats=(args.chat,))
             result = collect(config, _client_from_env(config.env))
     except (ValueError, ConfigurationError, sqlite3.Error) as exc:
         print(f"line-local-collector: {exc}", file=sys.stderr)

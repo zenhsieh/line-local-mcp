@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,6 +55,10 @@ class FakeArchive:
         if path == "/attachments":
             return {"attachments": list(ATTACHMENTS[name])}
         raise AssertionError(path)
+
+    def fetch_media(self, media_id):
+        self.calls.append(("GET", "/media"))
+        return SimpleNamespace(data=b"image-bytes")
 
 
 def write_config(
@@ -111,6 +116,75 @@ def test_collect_is_idempotent_and_records_sync(tmp_path):
         assert mirror.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     finally:
         mirror.close()
+
+
+def test_incremental_inbox_keeps_unknown_sender_and_media_private(tmp_path):
+    config_path = write_config(tmp_path, extra=(
+        f'media_chats = ["Client"]\nmedia_dir = "{tmp_path / "state" / "media"}"'),
+        profile_extra=(f'capture_all_senders = true\nself_sender_id = "Me"\nmedia_dir = "{tmp_path / "state" / "media"}"'))
+    archive = FakeArchive()
+    config = load_collector_config(config_path)
+    collect(config, archive)
+    profile = load_profile(config_path, "client")
+    assert asyncio.run(watch(profile))["new_messages"] == 1
+    events = [json.loads(line) for line in profile.inbox_file.read_text().splitlines()]
+    assert len(events) == 2
+    assert events[1]["attachments"][0]["media_status"] == "saved"
+    saved = Path(events[1]["attachments"][0]["local_path"])
+    assert saved.read_bytes() == b"image-bytes"
+    assert saved.stat().st_mode & 0o777 == 0o600
+    assert saved.parent.stat().st_mode & 0o777 == 0o700
+    assert asyncio.run(watch(profile))["new_messages"] == 0
+    assert len(profile.inbox_file.read_text().splitlines()) == 2
+    mirror = Mirror(config.mirror_db)
+    try:
+        mirror.insert_events([("unknown-id", "message", "Client", {
+            "time": "2026-01-01 10:03", "from": "New Person", "type": "text", "text": "new"})], "now")
+    finally:
+        mirror.close()
+    assert asyncio.run(watch(profile))["new_messages"] == 1
+    assert json.loads(profile.inbox_file.read_text().splitlines()[-1])["messages"][0]["sender_status"] == "unknown"
+
+
+def test_incremental_inbox_keeps_original_when_unsend_event_arrives(tmp_path):
+    config_path = write_config(tmp_path, profile_extra="capture_all_senders = true")
+    profile = load_profile(config_path, "client")
+    mirror = Mirror(load_collector_config(config_path).mirror_db)
+    try:
+        mirror.insert_events([("original", "message", "Client", {
+            "from": "Client", "type": "text", "text": "keep me", "message_id": "m1"})], "now")
+    finally:
+        mirror.close()
+    asyncio.run(watch(profile))
+    mirror = Mirror(load_collector_config(config_path).mirror_db)
+    try:
+        mirror.insert_events([("unsend", "message", "Client", {
+            "from": "Client", "type": "unsend", "message_id": "m1", "unsent_at": "later"})], "later")
+    finally:
+        mirror.close()
+    asyncio.run(watch(profile))
+    events = [json.loads(line) for line in profile.inbox_file.read_text().splitlines()]
+    assert events[0]["messages"][0]["text"] == "keep me"
+    assert events[1]["unsend"] == {"status": "已收回", "at": "later",
+                                    "notice": "已收回 at later", "message_id": "m1"}
+
+
+def test_incremental_inbox_reads_beyond_latest_window_and_recovers_cursor(tmp_path):
+    config_path = write_config(tmp_path, profile_extra="capture_all_senders = true\npoll_limit = 2")
+    profile = load_profile(config_path, "client")
+    mirror = Mirror(load_collector_config(config_path).mirror_db)
+    try:
+        mirror.insert_events([(f"event-{n}", "message", "Client", {
+            "from": "Client", "type": "text", "text": str(n)}) for n in range(5)], "now")
+    finally:
+        mirror.close()
+    assert asyncio.run(watch(profile))["new_messages"] == 5
+    assert len(profile.inbox_file.read_text().splitlines()) == 5
+    state = json.loads(profile.state_file.read_text())
+    state["mirror_seq"] = 0  # simulate crash before cursor replacement
+    profile.state_file.write_text(json.dumps(state))
+    assert asyncio.run(watch(profile))["new_messages"] == 0
+    assert len(profile.inbox_file.read_text().splitlines()) == 5
 
 
 def test_crashed_sync_is_recorded_not_raised_and_pull_continues(tmp_path):

@@ -66,6 +66,9 @@ class Profile:
     mirror_db: Path | None = None
     source_file: Path | None = None
     self_sender_id: str = ""
+    capture_all_senders: bool = False
+    mirror_start_seq: int = 0
+    media_dir: Path | None = None
 
     @property
     def state_file(self) -> Path:
@@ -203,6 +206,9 @@ def load_profile(config_path: Path, name: str) -> Profile:
         mirror_db=Path(_expand(mirror_db)) if mirror_db else None,
         source_file=Path(_expand(source_file)) if source_file else None,
         self_sender_id=str(raw.get("self_sender_id", "")).strip(),
+        capture_all_senders=bool(raw.get("capture_all_senders", False)),
+        mirror_start_seq=int(raw.get("mirror_start_seq", 0)),
+        media_dir=Path(_expand(str(raw["media_dir"]))) if raw.get("media_dir") else None,
     )
 
 
@@ -415,6 +421,9 @@ def _message_rows(messages: list[dict[str, Any]]) -> list[tuple[str, dict[str, A
     rows = []
     for message in messages:
         stable = {key: message.get(key) for key in ("time", "from", "chatId", "type", "text")}
+        for key in ("id", "message_id", "unsent_at"):
+            if key in message:
+                stable[key] = message[key]
         # Local case sources may describe lane topology and current execution state.
         # Keep optional metadata only when present so existing LINE fingerprints remain stable.
         for key in ("parent", "state", "progress"):
@@ -423,7 +432,10 @@ def _message_rows(messages: list[dict[str, Any]]) -> list[tuple[str, dict[str, A
         raw = json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         occurrence = occurrences[raw]
         occurrences[raw] += 1
-        digest = hashlib.sha256(f"message:{raw}:{occurrence}".encode()).hexdigest()
+        original_id = stable.get("id") or stable.get("message_id")
+        identity = (f"{original_id}:{stable.get('type')}:{stable.get('unsent_at')}"
+                    if original_id else f"{raw}:{occurrence}")
+        digest = hashlib.sha256(f"message:{identity}".encode()).hexdigest()
         rows.append((digest, stable))
     return rows
 
@@ -444,6 +456,8 @@ def _append_jsonl(path: Path, event: dict[str, Any]) -> None:
 
 
 async def watch(profile: Profile, bootstrap: bool = False) -> dict[str, Any]:
+    if profile.source == "mirror" and profile.capture_all_senders:
+        return _watch_mirror_incremental(profile, bootstrap)
     messages, attachments, sync = await _fetch(profile)
     with _lock(profile):
         state = _load_json(profile.state_file, {"seen": []})
@@ -530,6 +544,74 @@ async def watch(profile: Profile, bootstrap: bool = False) -> dict[str, Any]:
         "new_outgoing": 0 if bootstrap else len(outgoing_messages),
         "inbox": str(profile.inbox_file),
     }
+
+
+def _watch_mirror_incremental(profile: Profile, bootstrap: bool) -> dict[str, Any]:
+    """Capture every mirror event once by mirror sequence, including unknown senders."""
+    from .mirror import Mirror, media_path
+
+    assert profile.mirror_db is not None
+    with _lock(profile):
+        state = _load_json(profile.state_file, {})
+        cursor = int(state.get("mirror_seq", profile.mirror_start_seq))
+        mirror = Mirror(profile.mirror_db, readonly=True)
+        try:
+            rows = mirror.since(profile.contact, cursor)
+            sync = {"source": "mirror", "last_collected_at": mirror.get_meta("last_collected_at"),
+                    "last_sync_error": mirror.get_meta("last_sync_error")}
+        finally:
+            mirror.close()
+        # Recovery after an append succeeded but cursor replacement did not.
+        recorded = {str(event.get("mirror_fingerprint")) for _fp, event in inbox_rows(profile)}
+        recorded_outgoing = {str(event.get("mirror_fingerprint"))
+                             for _fp, event in outbox_rows(profile)}
+        counts = Counter()
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        for seq, fingerprint, kind, payload in rows:
+            sender = str(payload.get("from") or "")
+            if sender == profile.self_sender_id and profile.self_sender_id:
+                if not bootstrap and fingerprint not in recorded_outgoing:
+                    _append_jsonl(profile.outbox_file, {"detected_at": now, "profile": profile.name,
+                        "mirror_seq": seq, "mirror_fingerprint": fingerprint,
+                        "messages": [payload] if kind == "message" else [],
+                        "attachments": [payload] if kind == "attachment" else []})
+                    recorded_outgoing.add(fingerprint)
+                    counts["outgoing"] += 1
+            elif fingerprint not in recorded and not bootstrap:
+                row = dict(payload)
+                row["sender_status"] = "known" if sender in profile.incoming_aliases else "unknown"
+                event_type = str(row.get("type") or "").lower()
+                unsent = event_type in {"unsend", "retract", "retracted"} or bool(row.get("unsent_at"))
+                if kind == "attachment" and profile.media_dir is not None:
+                    media_id = str(row.get("media_id") or "")
+                    if media_id:
+                        path = media_path(profile.media_dir, media_id)
+                        row["local_path"] = str(path) if path.is_file() else None
+                        row["media_status"] = "saved" if path.is_file() else "unavailable"
+                event = {"detected_at": now, "profile": profile.name,
+                         "project_label": profile.project_label, "contact": profile.contact,
+                         "mirror_seq": seq, "mirror_fingerprint": fingerprint,
+                         "messages": [row] if kind == "message" and not unsent else [],
+                         "attachments": [row] if kind == "attachment" else []}
+                if unsent:
+                    unsent_at = row.get("unsent_at") or row.get("time") or now
+                    event["unsend"] = {"status": "已收回", "at": unsent_at,
+                                       "notice": f"已收回 at {unsent_at}",
+                                       "message_id": row.get("id") or row.get("message_id")}
+                _append_jsonl(profile.inbox_file, event)
+                recorded.add(fingerprint)
+                counts[kind] += 1
+            cursor = seq
+            state.update({"profile": profile.name, "contact": profile.contact,
+                          "last_checked_at": now, "mirror_seq": cursor, "last_sync": sync})
+            _write_private(profile.state_file, state)
+        if not rows:
+            state.update({"profile": profile.name, "contact": profile.contact,
+                          "last_checked_at": now, "mirror_seq": cursor, "last_sync": sync})
+            _write_private(profile.state_file, state)
+    return {"checked_at": now, "bootstrap": bootstrap,
+            "new_messages": counts["message"], "new_attachments": counts["attachment"],
+            "new_outgoing": counts["outgoing"], "inbox": str(profile.inbox_file)}
 
 
 def _read_jsonl_rows(path: Path) -> list[tuple[str, dict[str, Any]]]:
