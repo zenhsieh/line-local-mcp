@@ -180,11 +180,12 @@ class Mirror:
         rows.reverse()
         return rows
 
-    def since(self, chat: str, seq: int) -> list[tuple[int, str, str, dict[str, Any]]]:
+    def since(self, chat: str, seq: int) -> list[tuple[int, str, str, dict[str, Any], str]]:
         """All later rows, without a newest-N window that can silently skip bursts."""
-        return [(row["seq"], row["fingerprint"], row["kind"], json.loads(row["payload"]))
+        return [(row["seq"], row["fingerprint"], row["kind"], json.loads(row["payload"]),
+                 row["collected_at"])
                 for row in self.conn.execute(
-                    "SELECT seq, fingerprint, kind, payload FROM events"
+                    "SELECT seq, fingerprint, kind, payload, collected_at FROM events"
                     " WHERE chat = ? AND seq > ? ORDER BY seq", (chat, seq))]
 
     def stats(self) -> dict[str, Any]:

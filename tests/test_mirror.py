@@ -15,7 +15,7 @@ from line_local_mcp.mirror import (
     collect,
     load_collector_config,
 )
-from line_local_mcp.pipeline import load_profile, watch
+from line_local_mcp.pipeline import inject_pending, load_profile, watch
 
 MESSAGES = {
     "Client": [
@@ -185,6 +185,59 @@ def test_incremental_inbox_reads_beyond_latest_window_and_recovers_cursor(tmp_pa
     profile.state_file.write_text(json.dumps(state))
     assert asyncio.run(watch(profile))["new_messages"] == 0
     assert len(profile.inbox_file.read_text().splitlines()) == 5
+
+
+def test_old_message_recollected_today_backfills_without_notification(tmp_path):
+    config_path = write_config(tmp_path, profile_extra="""
+capture_all_senders = true
+notify_after = "2026-11-05T14:21:55+08:00"
+[profiles.client.injection]
+enabled = true
+target_strategy = "explicit"
+target = "test"
+agent_command = ["/bin/true"]
+""")
+    profile = load_profile(config_path, "client")
+    mirror = Mirror(load_collector_config(config_path).mirror_db)
+    try:
+        mirror.insert_events([("old-but-new-seq", "message", "Client", {
+            "from": "Client", "type": "text", "time": "2026-06-11 14:21",
+            "text": "historical"})], "2026-11-05T18:08:24+08:00")
+    finally:
+        mirror.close()
+    assert asyncio.run(watch(profile))["new_messages"] == 1
+    old = json.loads(profile.inbox_file.read_text().splitlines()[0])
+    assert old["backfill"] is True
+    assert inject_pending(profile)["skipped_backfill"] == 1
+    mirror = Mirror(load_collector_config(config_path).mirror_db)
+    try:
+        mirror.insert_events([("new", "message", "Client", {
+            "from": "Client", "type": "text", "time": "2026-11-05 18:09",
+            "text": "new"})], "2026-11-05T18:09:00+08:00")
+    finally:
+        mirror.close()
+    assert asyncio.run(watch(profile))["new_messages"] == 1
+    current = json.loads(profile.inbox_file.read_text().splitlines()[-1])
+    assert current["backfill"] is False
+    assert inject_pending(profile)["sent"] == 1
+
+
+def test_pre_fix_inbox_row_without_backfill_flag_is_suppressed_by_source_time(tmp_path):
+    config_path = write_config(tmp_path, profile_extra="""
+notify_after = "2026-11-05T14:21:55+08:00"
+[profiles.client.injection]
+enabled = true
+target_strategy = "explicit"
+target = "test"
+agent_command = ["/bin/true"]
+""")
+    profile = load_profile(config_path, "client")
+    profile.state_dir.mkdir(parents=True)
+    profile.inbox_file.write_text(json.dumps({"messages": [{
+        "time": "2026-06-11 14:21", "from": "Client", "text": "historical"}]}) + "\n")
+    result = inject_pending(profile)
+    assert result["sent"] == 0
+    assert result["skipped_backfill"] == 1
 
 
 def test_crashed_sync_is_recorded_not_raised_and_pull_continues(tmp_path):

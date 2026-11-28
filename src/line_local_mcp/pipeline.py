@@ -69,6 +69,7 @@ class Profile:
     capture_all_senders: bool = False
     mirror_start_seq: int = 0
     media_dir: Path | None = None
+    notify_after: str = ""
 
     @property
     def state_file(self) -> Path:
@@ -169,6 +170,9 @@ def load_profile(config_path: Path, name: str) -> Profile:
         raise ValueError("injection.payload must be event, task-summary, or compact")
 
     aliases = raw.get("incoming_aliases", [raw["contact"]])
+    notify_after = str(raw.get("notify_after", "")).strip()
+    if notify_after and datetime.fromisoformat(notify_after).tzinfo is None:
+        raise ValueError("notify_after must include a timezone offset")
     return Profile(
         name=name,
         project_label=str(raw["project_label"]),
@@ -209,6 +213,7 @@ def load_profile(config_path: Path, name: str) -> Profile:
         capture_all_senders=bool(raw.get("capture_all_senders", False)),
         mirror_start_seq=int(raw.get("mirror_start_seq", 0)),
         media_dir=Path(_expand(str(raw["media_dir"]))) if raw.get("media_dir") else None,
+        notify_after=notify_after,
     )
 
 
@@ -546,6 +551,26 @@ async def watch(profile: Profile, bootstrap: bool = False) -> dict[str, Any]:
     }
 
 
+def _before_notify_after(profile: Profile, event: dict[str, Any]) -> bool:
+    """Classify an old source event even when it arrived in the mirror today."""
+    if not profile.notify_after:
+        return False
+    cutoff = datetime.fromisoformat(profile.notify_after)
+    values = [str(row.get("time") or "") for row in
+              event.get("messages", []) + event.get("attachments", [])]
+    values = [value for value in values if value]
+    if not values:
+        values = [str(event.get("source_time") or event.get("mirror_collected_at") or "")]
+    parsed = []
+    for value in values:
+        try:
+            when = datetime.fromisoformat(value)
+        except ValueError:
+            continue
+        parsed.append(when if when.tzinfo else when.replace(tzinfo=cutoff.tzinfo))
+    return bool(parsed) and all(when < cutoff for when in parsed)
+
+
 def _watch_mirror_incremental(profile: Profile, bootstrap: bool) -> dict[str, Any]:
     """Capture every mirror event once by mirror sequence, including unknown senders."""
     from .mirror import Mirror, media_path
@@ -567,7 +592,7 @@ def _watch_mirror_incremental(profile: Profile, bootstrap: bool) -> dict[str, An
                              for _fp, event in outbox_rows(profile)}
         counts = Counter()
         now = datetime.now().astimezone().isoformat(timespec="seconds")
-        for seq, fingerprint, kind, payload in rows:
+        for seq, fingerprint, kind, payload, collected_at in rows:
             sender = str(payload.get("from") or "")
             if sender == profile.self_sender_id and profile.self_sender_id:
                 if not bootstrap and fingerprint not in recorded_outgoing:
@@ -591,8 +616,12 @@ def _watch_mirror_incremental(profile: Profile, bootstrap: bool) -> dict[str, An
                 event = {"detected_at": now, "profile": profile.name,
                          "project_label": profile.project_label, "contact": profile.contact,
                          "mirror_seq": seq, "mirror_fingerprint": fingerprint,
+                         "mirror_collected_at": collected_at,
+                         "source_time": row.get("time"),
                          "messages": [row] if kind == "message" and not unsent else [],
                          "attachments": [row] if kind == "attachment" else []}
+                event["backfill"] = seq <= profile.mirror_start_seq or _before_notify_after(
+                    profile, event)
                 if unsent:
                     unsent_at = row.get("unsent_at") or row.get("time") or now
                     event["unsend"] = {"status": "已收回", "at": unsent_at,
@@ -837,8 +866,15 @@ def inject_pending(profile: Profile) -> dict[str, int]:
     seen_set = set(seen)
     sent = failed = 0
     skipped_pleasantries = 0
+    skipped_backfill = 0
     for fingerprint, event in inbox_rows(profile):
         if fingerprint in seen_set:
+            continue
+        if event.get("backfill") is True or _before_notify_after(profile, event):
+            seen.append(fingerprint)
+            seen_set.add(fingerprint)
+            _write_private(profile.injection_state_file, {"seen": seen[-profile.keep_fingerprints :]})
+            skipped_backfill += 1
             continue
         if profile.skip_pleasantries and _is_pleasantry(event):
             seen.append(fingerprint)
@@ -883,6 +919,8 @@ def inject_pending(profile: Profile) -> dict[str, int]:
     result = {"sent": sent, "failed": failed, "disabled": 0, "paused": 0}
     if skipped_pleasantries:
         result["skipped_pleasantries"] = skipped_pleasantries
+    if skipped_backfill:
+        result["skipped_backfill"] = skipped_backfill
     return result
 
 

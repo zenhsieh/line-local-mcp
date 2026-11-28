@@ -57,6 +57,12 @@ For a group that must keep every sender, set `capture_all_senders = true`,
 every mirror row after its saved `mirror_seq`, appends one inbox row per event,
 and labels senders outside `incoming_aliases` as `unknown`. The mirror sequence
 is saved after the inbox append; a retry checks existing mirror fingerprints.
+Set `notify_after` to the pilot activation time with a timezone offset. A row
+whose original message time predates that boundary is appended with
+`backfill = true` and marked seen for injection. The injection check also
+classifies older inbox rows that predate this flag, so they cannot be replayed
+as new notifications. Newly collected historical rows can have fresh mirror
+sequence numbers when the upstream text changes; sequence alone is insufficient.
 Set `media_chats` and `media_dir` on the collector to copy available attachment
 bytes into a private `0700` directory with `0600` files. The profile may use the
 same `media_dir` to link each attachment row to its local copy. A failed media
