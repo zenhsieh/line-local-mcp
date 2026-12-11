@@ -62,6 +62,7 @@ class Profile:
     injection_payload: str
     skip_pleasantries: bool
     new_task_status: str
+    config_path: Path
     source: str = "mcp"
     mirror_db: Path | None = None
     source_file: Path | None = None
@@ -180,6 +181,7 @@ def load_profile(config_path: Path, name: str) -> Profile:
         raise ValueError("notify_after must include a timezone offset")
     return Profile(
         name=name,
+        config_path=config_path.resolve(),
         project_label=str(raw["project_label"]),
         contact=str(raw["contact"]),
         incoming_aliases=frozenset(str(item) for item in aliases),
@@ -717,36 +719,23 @@ def injection_active(profile: Profile) -> bool:
     return profile.injection_configured and injection_switch(profile) is not False
 
 
-def set_injection_switch(profile: Profile, enabled: bool) -> dict[str, Any]:
-    """Flip the runtime switch.  Turning it on never replays the backlog.
-
-    Everything already in the inbox while injection was off has been visible on the
-    dashboard and in the task file; it is marked as seen so only events that arrive
-    from now on reach the agent.
-    """
-    skipped = 0
-    if enabled:
-        state = _load_json(profile.injection_state_file, {"seen": []})
-        seen = list(state.get("seen", []))
-        seen_set = set(seen)
-        for fingerprint, _event in inbox_rows(profile):
-            if fingerprint not in seen_set:
-                seen.append(fingerprint)
-                seen_set.add(fingerprint)
-                skipped += 1
-        _write_private(profile.injection_state_file, {"seen": seen[-profile.keep_fingerprints :]})
-    _write_private(
-        profile.injection_override_file,
-        {
-            "enabled": enabled,
-            "changed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        },
+def injection_control(profile: Profile, action: str) -> dict[str, Any]:
+    """Call the Rust LINE runtime switch and return its JSON reply."""
+    binary = os.environ.get("DGOS_LINE_COCKPIT_RUN_BIN") or (
+        Path.home() / ".local/share/dgos/line-cockpit-run"
     )
-    return {
-        "enabled": enabled,
-        "configured": profile.injection_configured,
-        "backlog_skipped": skipped,
-    }
+    result = subprocess.run(
+        [binary, "injection", profile.config_path, profile.name, action],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode:
+        raise RuntimeError(f"line-cockpit-run injection {action} exited {result.returncode}")
+    return json.loads(result.stdout)
+
+
+def set_injection_switch(profile: Profile, enabled: bool) -> dict[str, Any]:
+    return injection_control(profile, "on" if enabled else "off")
 
 
 def _event_task_summary(profile: Profile, fingerprint: str, event: dict[str, Any]) -> str:

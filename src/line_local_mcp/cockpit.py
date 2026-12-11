@@ -38,10 +38,10 @@ from .pipeline import (
     inbox_rows,
     inject_pending,
     injection_active,
+    injection_control,
     injection_switch,
     load_profile,
     outbox_rows,
-    set_injection_switch,
     todo_add,
     watch,
 )
@@ -1249,7 +1249,7 @@ def toggle_injection(profile: Profile) -> dict[str, Any] | None:
     """Flip the switch from the dashboard.  No-op when the profile has no injection."""
     if not profile.injection_configured:
         return None
-    return set_injection_switch(profile, not injection_active(profile))
+    return injection_control(profile, "toggle")
 
 
 def _handle_input(
@@ -1362,14 +1362,7 @@ def main() -> int:
             dashboard(profile, args.watch, args.interval)
             return 0
         if args.command == "injection":
-            if args.action == "status":
-                status = {
-                    "configured": profile.injection_configured,
-                    "switch": injection_switch(profile),
-                    "active": injection_active(profile),
-                }
-            else:
-                status = set_injection_switch(profile, args.action == "on")
+            status = injection_control(profile, args.action)
             print(json.dumps(status, ensure_ascii=False, sort_keys=True))
             return 0
         with _cockpit_lock(profile.state_dir):
